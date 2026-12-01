@@ -65,6 +65,13 @@ class ColumnDetectionError(RuntimeError):
     """Raised when a file has no usable timestamp or no usable phase currents."""
 
 
+def _column_list(frame: pd.DataFrame, limit: int = 12) -> str:
+    """Column names for an error message, truncated so it stays readable."""
+    names = [str(c) for c in frame.columns]
+    shown = ", ".join(names[:limit])
+    return shown if len(names) <= limit else f"{shown}, ... (+{len(names) - limit} more)"
+
+
 @dataclass
 class ColumnMap:
     """Which source column holds which quantity for which phase."""
@@ -181,9 +188,20 @@ def detect_columns(frame: pd.DataFrame, override: dict | None = None) -> ColumnM
 
     timestamp = override.get("timestamp") or _find_timestamp(frame)
     if not timestamp:
+        # A workbook of DT data often carries an asset or master sheet beside
+        # the telemetry. Say which case this is instead of only naming the
+        # missing timestamp, so an expected skip is not mistaken for a failure.
+        looks_like_telemetry = any(
+            (_classify(str(c)) or ("", ""))[0] == "current" for c in frame.columns
+        )
+        problem = (
+            "no timestamp column found"
+            if looks_like_telemetry
+            else "not telemetry: no timestamp or phase current columns"
+        )
         raise ColumnDetectionError(
-            "no timestamp column found; name it 'timestamp' or pass one with "
-            f"--map (columns seen: {', '.join(map(str, frame.columns))})"
+            f"{problem}; name the time column 'timestamp' or pass one with "
+            f"--map (columns seen: {_column_list(frame)})"
         )
 
     mapping = ColumnMap(timestamp=str(timestamp))
@@ -208,9 +226,13 @@ def detect_columns(frame: pd.DataFrame, override: dict | None = None) -> ColumnM
 
     if not mapping.has_all_phase_currents():
         missing = [p for p in PHASES if p not in mapping.current]
+        found = (
+            ", ".join(f"{p}={mapping.current[p]}" for p in PHASES if p in mapping.current)
+            or "none"
+        )
         raise ColumnDetectionError(
-            f"could not find phase current columns for {', '.join(missing)}; "
-            f"columns seen: {', '.join(map(str, frame.columns))}"
+            f"no phase current column found for {', '.join(missing)} "
+            f"(found: {found}); columns seen: {_column_list(frame)}"
         )
     return mapping
 
@@ -264,30 +286,42 @@ def _dataset_from_frame(
     return Dataset(name=name, source=source, frame=canonicalise(raw, columns), columns=columns)
 
 
-def load_path(path: Path, override: dict | None = None, sheet: str | None = None) -> list[Dataset]:
-    """Load every dataset held in one file."""
+def load_path(
+    path: Path, override: dict | None = None, sheet: str | None = None
+) -> tuple[list[Dataset], list[tuple[str, str]]]:
+    """Load every dataset held in one file.
+
+    Returns the datasets plus ``(source, reason)`` pairs for anything skipped.
+    Workbooks routinely mix an asset or master sheet in with the telemetry, so a
+    sheet that cannot be read is reported and stepped over rather than being
+    allowed to abort its siblings.
+    """
     suffix = path.suffix.lower()
 
     if suffix in EXCEL_SUFFIXES:
         sheets = pd.read_excel(path, sheet_name=sheet if sheet else None)
         if isinstance(sheets, pd.DataFrame):  # a single named sheet was requested
             sheets = {sheet: sheets}
-        datasets = []
+
+        datasets: list[Dataset] = []
+        skipped: list[tuple[str, str]] = []
         for sheet_name, raw in sheets.items():
+            label = f"{path.name}[{sheet_name}]"
             if raw.empty:
+                skipped.append((label, "sheet is empty"))
                 continue
-            datasets.append(
-                _dataset_from_frame(
-                    name=str(sheet_name),
-                    source=f"{path.name}[{sheet_name}]",
-                    raw=raw,
-                    override=override,
+            try:
+                datasets.append(
+                    _dataset_from_frame(
+                        name=str(sheet_name), source=label, raw=raw, override=override
+                    )
                 )
-            )
-        return datasets
+            except Exception as exc:
+                skipped.append((label, str(exc)))
+        return datasets, skipped
 
     if suffix in CSV_SUFFIXES:
-        return [_dataset_from_frame(path.stem, path.name, _read_csv(path), override)]
+        return [_dataset_from_frame(path.stem, path.name, _read_csv(path), override)], []
 
     raise ColumnDetectionError(f"unsupported file type: {path.name}")
 
@@ -323,11 +357,12 @@ def load_inputs(
             skipped.append((str(path), "file not found"))
             continue
         try:
-            loaded = load_path(path, override, sheet)
-        except Exception as exc:  # a bad sheet should not sink the whole run
+            loaded, sheet_skips = load_path(path, override, sheet)
+        except Exception as exc:  # unreadable file, bad password, wrong format
             skipped.append((path.name, str(exc)))
             continue
-        if not loaded:
+        skipped.extend(sheet_skips)
+        if not loaded and not sheet_skips:
             skipped.append((path.name, "no usable rows"))
         datasets.extend(loaded)
 
