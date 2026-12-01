@@ -1,7 +1,7 @@
 // =====================================================================
 //  DTMS v3 — Distribution Transformer Monitoring System
 //
-//  ESP32 + 4x PZEM-004T (100 A) on 500/5 CTs + SIM7672S LTE Cat 1
+//  ESP32 + 4x PZEM-004T (100 A) on 500/5 CTs + A7672S LTE Cat 1 / 2G
 //
 //  Measures R, Y, B and neutral at the transformer and uploads to the
 //  DPS Cloud Optimization Engine.
@@ -12,7 +12,7 @@
 //    measurement.h     sample types, plausibility gate, neutral check
 //    calibration.h     per-channel CT config in NVS
 //    pzem_bus.h        four addressed meters on one Modbus bus
-//    modem_sim7672.h   SIM7672S driver
+//    modem_a7672s.h    A7672S driver
 //    telemetry.h       wire format and store-and-forward spool
 //    console.h         serial commissioning
 //
@@ -34,7 +34,7 @@
 #include "measurement.h"
 #include "calibration.h"
 #include "pzem_bus.h"
-#include "modem_sim7672.h"
+#include "modem_a7672s.h"
 #include "telemetry.h"
 
 #if DTMS_HAS_LCD
@@ -179,7 +179,7 @@ static void handleCommandJson(const String &body)
   }
   else if (body.indexOf("\"ota\"") >= 0)
   {
-    // OTA over the SIM7672S reuses the segmented AT+HTTPREAD streaming
+    // OTA over the A7672S reuses the segmented AT+HTTPREAD streaming
     // download in include/ota.h. Not wired up in this build: that file
     // still calls into include/simcom_gsm.h, and running two modem
     // drivers side by side is how you get a bricked unit on a pole.
@@ -228,6 +228,7 @@ static void sendHeartbeat()
   body += ",\"uptime\":" + String(millis() / 1000);
   body += ",\"rssi\":" + String(g_modem.rssi_dbm);
   body += ",\"operator\":\"" + String(g_modem.operatorName) + "\"";
+  body += ",\"rat\":\"" + String(g_modem.rat) + "\"";
   body += ",\"spool\":" + String((unsigned)g_spool.count());
   body += ",\"spool_dropped\":" + String((unsigned long)g_spool.dropped());
   body += ",\"uploads_ok\":" + String((unsigned long)g_uploadsOk);
@@ -281,7 +282,7 @@ static void commsTask(void *)
         Serial.println(F("[MODEM] link down, retrying"));
 
         // Escalate: re-attach a few times, then cycle the radio. A
-        // SIM7672S that has lost the bearer usually comes back on attach;
+        // A7672S that has lost the bearer usually comes back on attach;
         // one that has stopped answering AT needs PWRKEY.
         if (consecutiveFailures >= 3)
         {
@@ -307,7 +308,13 @@ static void commsTask(void *)
     }
 
     // ---- upload ----
-    bool due = (now - lastUploadAttempt >= g_cal.upload_interval_ms);
+    // On a 2G bearer a TLS handshake plus a 600 byte POST does not fit in
+    // the LTE cadence. Stretch the interval rather than accumulating
+    // timeouts and spooling records we will never catch up on.
+    uint32_t interval = g_cal.upload_interval_ms;
+    if (modemOnSlowBearer()) interval *= SLOW_BEARER_INTERVAL_FACTOR;
+
+    bool due = (now - lastUploadAttempt >= interval);
     if (due || g_forceUpload)
     {
       lastUploadAttempt = now;
@@ -369,6 +376,7 @@ static void commsTask(void *)
     {
       lastHeartbeat = now;
       g_modem.rssi_dbm = modemParseCsq();
+      modemReadRat(); // the bearer can change under us without a reattach
       if (g_modem.epochAtSync_s == 0) modemSyncClock();
       sendHeartbeat();
     }

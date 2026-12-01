@@ -1,11 +1,14 @@
 # DTMS v3 firmware
 
 Transformer-level sensing node for the DPS phase-balancing system.
-ESP32, four PZEM-004T v3.0 (100 A) meters on 500/5 CTs, SIM7672S LTE Cat 1.
+ESP32, four PZEM-004T v3.0 (100 A) meters on 500/5 CTs, SIMCom A7672S
+(LTE Cat 1 + 2G, no GNSS).
 
 Replaces `main_master/main_master.ino` + `include/`, which targeted the
-A7677S modem and 200/5 CTs. The old sketch is left in place so a unit can be
-reflashed back to it.
+A7677S modem and 200/5 CTs. Both modems are A76XX-family parts on the ASR1603
+platform sharing one AT command manual, so the HTTP and TLS sequences carried
+over unchanged. The old sketch is left in place so a unit can be reflashed
+back to it.
 
 ---
 
@@ -118,7 +121,7 @@ clean, plausible zero. v3 gates channel validity on whether the Modbus
 transaction succeeded (the library returns `NAN` when it fails), not on the
 magnitude of the voltage.
 
-### SIM7672S modem (UART1)
+### A7672S modem (UART1)
 
 | Signal | ESP32 |
 |---|---|
@@ -135,6 +138,26 @@ failures.
 Most carrier boards invert PWRKEY through a transistor, so driving the GPIO
 high pulls PWRKEY down. If your board drives PWRKEY directly, set
 `MODEM_PWRKEY_ACTIVE_HIGH 0` in `config.h`.
+
+**2G fallback is configured deliberately.** The A7672S supports
+[LTE-FDD / GSM / GPRS / EDGE](https://www.engineersgarage.com/a7672-4g-modem-at-command-testing/),
+and the firmware sets `AT+CNMP=2` (automatic) so it prefers LTE and falls back
+to 2G. This is the reason for choosing this part over an LTE-only module: a
+pole-mounted unit on a rural distribution transformer cannot be relied on to
+have LTE coverage, and an LTE-only module at such a site just goes dark.
+
+Setting the mode explicitly matters because a board that shipped pinned to
+LTE-only (`CNMP=38`) will never attach where there is no LTE, and the symptom
+is indistinguishable from a dead SIM. The
+[mode values](https://www.waveshare.com/wiki/Template:SIMCOM%E6%A8%A1%E7%BB%84%E5%B8%B8%E8%A7%81AT%E6%8C%87%E4%BB%A4%E8%AF%B4%E6%98%8E)
+are 2 automatic, 13 GSM only, 38 LTE only, 48 any mode but LTE.
+
+The bearer actually in use is read back with `AT+CPSI` and reported in the
+heartbeat as `rat`, and shown by the console's `s` command. When it is 2G the
+upload interval is multiplied by `SLOW_BEARER_INTERVAL_FACTOR` (default 4),
+because a TLS handshake plus a 600-byte POST does not fit in the LTE cadence
+over GPRS. Without that, a unit on 2G accumulates timeouts and spools records
+it can never catch up on.
 
 ### LCD (optional, I2C)
 
@@ -194,9 +217,9 @@ timeout, so a slow upload stalled measurement, the display and the console
 together. It also ran with `SEND_INTERVAL_MS = 0`, uploading as fast as the
 modem could complete a round trip: the captured dataset works out to one POST
 every 2.49 s, about 34,700 per day per device. v3 samples at 1 s and uploads
-on a 15 s cadence, with an immediate upload when neutral current crosses
-`FAST_UPLOAD_NEUTRAL_A` so the balancing loop stays responsive during the
-events that actually matter.
+on a 15 s cadence (stretched 4x on a 2G bearer), with an immediate upload when
+neutral current crosses `FAST_UPLOAD_NEUTRAL_A` so the balancing loop stays
+responsive during the events that actually matter.
 
 ### Store and forward
 
@@ -219,6 +242,11 @@ that the current backend will ignore:
 | `ts` | device UTC timestamp from `AT+CCLK`. A sample that arrives after an outage is otherwise indistinguishable from a live one, which is the whole point of the spool. |
 | `i_n_exp` | neutral current implied by the three phase currents. Lets the server spot a miswired or mis-scaled neutral CT without a site visit. |
 | `flags` | per-channel validity, saturation, clock sync state. |
+
+The heartbeat gains `rat`, the radio access technology in use. A unit that has
+quietly fallen back to GPRS behaves very differently from one on LTE, and the
+server should be able to tell them apart before it starts reasoning about why
+a particular transformer's data is sparse.
 
 ### Plausibility gate
 
@@ -279,7 +307,7 @@ cancelling — is what the cloud engine should learn. Not the objective itself.
 download, but it calls into `include/simcom_gsm.h`. Running two modem drivers
 side by side is how you get a bricked unit on a pole, so it is deliberately
 left out of this build; the `ota` command logs and does nothing. Porting it
-onto `modem_sim7672.h` should come before any field deployment, because
+onto `modem_a7672s.h` should come before any field deployment, because
 without it every firmware change is a site visit.
 
 **TLS is encrypted but not authenticated.** `AT+CSSLCFG="authmode",0,0` skips

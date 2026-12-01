@@ -4,7 +4,7 @@
 #include "config.h"
 #include "calibration.h"
 #include "pzem_bus.h"
-#include "modem_sim7672.h"
+#include "modem_a7672s.h"
 #include "telemetry.h"
 
 // =====================================================================
@@ -66,6 +66,8 @@ inline void consoleStatus()
   Serial.printf("Operator    : %s  RSSI %d dBm\n",
                 g_modem.operatorName[0] ? g_modem.operatorName : "-",
                 g_modem.rssi_dbm);
+  Serial.printf("Bearer      : %s%s\n", g_modem.rat[0] ? g_modem.rat : "-",
+                modemOnSlowBearer() ? "  (2G, upload cadence stretched)" : "");
   uint32_t ep = modemEpochNow();
   Serial.printf("Network time: %s\n", ep ? String(ep).c_str() : "not synced");
   Serial.printf("Spool       : %u queued, %lu dropped\n",

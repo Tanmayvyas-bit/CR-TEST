@@ -6,12 +6,18 @@
 #include "calibration.h"
 
 // =====================================================================
-//  SIM7672S driver
+//  A7672S driver
 //
-//  The SIM7672 and A767x families both sit on SIMCom's ASR1603 Cat 1
-//  platform and share the SIM800-compatible AT set, so the HTTP and TLS
-//  command sequences carried over from the previous A7677S firmware apply
-//  unchanged. What differs here is the plumbing around them.
+//  SIMCom A7672S, LTE Cat 1 on the ASR1603 platform, supporting
+//  LTE-FDD / GSM / GPRS / EDGE. Same A76XX family and AT command manual
+//  as the A7677S the previous firmware targeted, so the HTTP and TLS
+//  sequences in include/simcom_gsm.h carry over unchanged. What differs
+//  here is the plumbing around them.
+//
+//  The 2G fallback matters for this application. A pole-mounted unit on
+//  a rural distribution transformer cannot be relied on to have LTE
+//  coverage, and an LTE-only module at such a site simply goes dark.
+//  AT+CNMP=2 leaves the module free to attach on either, preferring LTE.
 //
 //  Changes from include/simcom_gsm.h:
 //
@@ -21,13 +27,17 @@
 //  2. Reads terminate on the response terminator instead of always
 //     burning the full timeout. The old SIM check alone cost a guaranteed
 //     five seconds of every init attempt.
-//  3. EPS registration is checked with AT+CEREG as well as AT+CREG. On an
-//     LTE-first module CREG alone can report unregistered while the data
-//     bearer is up, and vice versa.
-//  4. Network time is read with AT+CCLK and used to stamp samples. Without
+//  3. Network mode is set explicitly to automatic, and the radio access
+//     technology actually in use is read back with AT+CPSI and reported.
+//     A unit that has quietly fallen back to GPRS behaves very
+//     differently from one on LTE, and the server should know which.
+//  4. Registration is checked with AT+CEREG and AT+CREG. EPS registration
+//     covers the LTE attach, circuit-switched registration covers the 2G
+//     attach, and either one is sufficient.
+//  5. Network time is read with AT+CCLK and used to stamp samples. Without
 //     it, a batch spooled through an outage arrives with no indication of
 //     when any of it was measured.
-//  5. Default baud stays at 115200. The old driver pushed the link to
+//  6. Default baud stays at 115200. The old driver pushed the link to
 //     921600 via AT+IPREX; at that rate a marginal UART corrupts AT
 //     responses in ways that present as network faults.
 //
@@ -47,6 +57,7 @@ struct ModemState
   uint32_t epochAtSync_s;
   uint32_t millisAtSync;
   char operatorName[24];
+  char rat[12]; // "LTE", "GSM", "NO SERVICE"
 };
 
 static ModemState g_modem;
@@ -226,6 +237,42 @@ inline int modemParseCsq()
   return -113 + 2 * rssi; // 3GPP TS 27.007 mapping
 }
 
+// Read the radio access technology actually in use. AT+CPSI returns the
+// serving cell summary, whose first field is the RAT:
+//   +CPSI: LTE,Online,404-45,...
+//   +CPSI: GSM,Online,404-45,...
+//   +CPSI: NO SERVICE,Online
+inline void modemReadRat()
+{
+  String r = atSend("AT+CPSI?", 3000);
+  int i = r.indexOf("+CPSI: ");
+  if (i < 0)
+  {
+    g_modem.rat[0] = '\0';
+    return;
+  }
+
+  int start = i + 7;
+  int comma = r.indexOf(',', start);
+  int eol = r.indexOf('\r', start);
+  int end = (comma > 0 && (eol < 0 || comma < eol)) ? comma : (eol > 0 ? eol : r.length());
+
+  String rat = r.substring(start, end);
+  rat.trim();
+  strncpy(g_modem.rat, rat.c_str(), sizeof(g_modem.rat) - 1);
+  g_modem.rat[sizeof(g_modem.rat) - 1] = '\0';
+}
+
+// True when the bearer is 2G. A TLS handshake plus a 600 byte POST over
+// GPRS does not fit in the LTE upload cadence, so the comms task stretches
+// its interval rather than queueing failures.
+inline bool modemOnSlowBearer()
+{
+  return strncmp(g_modem.rat, "GSM", 3) == 0 ||
+         strncmp(g_modem.rat, "EDGE", 4) == 0 ||
+         strncmp(g_modem.rat, "GPRS", 4) == 0;
+}
+
 inline bool modemIsRegistered()
 {
   // EPS registration first: this is the one that matters on an LTE
@@ -288,6 +335,14 @@ inline bool modemAttach()
     return false;
   }
 
+  // Network mode: 2 = automatic, 13 = GSM only, 38 = LTE only,
+  // 48 = any mode but LTE. Automatic lets the A7672S prefer LTE and fall
+  // back to 2G, which is the point of choosing this part for a rural
+  // pole-mounted site. Setting it explicitly matters because a board that
+  // shipped pinned to LTE-only will never attach where there is no LTE,
+  // and the symptom is indistinguishable from a dead SIM.
+  atOk("AT+CNMP=2", 3000);
+
   Serial.println(F("[MODEM] waiting for registration"));
   bool reg = false;
   for (int i = 0; i < 30; i++)
@@ -303,7 +358,11 @@ inline bool modemAttach()
   }
   g_modem.registered = true;
   g_modem.rssi_dbm = modemParseCsq();
-  Serial.printf("[MODEM] registered, RSSI %d dBm\n", g_modem.rssi_dbm);
+  modemReadRat();
+  Serial.printf("[MODEM] registered on %s, RSSI %d dBm\n",
+                g_modem.rat[0] ? g_modem.rat : "unknown", g_modem.rssi_dbm);
+  if (modemOnSlowBearer())
+    Serial.println(F("[MODEM] 2G bearer; upload cadence will be stretched"));
 
   String ops = atSend("AT+COPS?", 5000);
   int q1 = ops.indexOf('"');

@@ -7,7 +7,7 @@
 //    ESP32 (dual core)
 //    4x PZEM-004T v3.0 (100 A variant) on one addressed Modbus-RTU bus
 //    4x 500/5 A industrial CT feeding the PZEM clamps
-//    SIM7672S LTE Cat 1 modem (ASR1603, SIM800-compatible AT set)
+//    SIMCom A7672S, LTE Cat 1 + 2G (ASR1603, A76XX AT command set)
 //    Optional 20x4 I2C character LCD
 //
 //  Everything that can differ between units lives in NVS, not here.
@@ -36,7 +36,12 @@
 #define PZEM_ADDR_N 0x04
 
 // ---------------------------------------------------------------------
-//  SIM7672S modem (UART1)
+//  A7672S modem (UART1)
+//
+//  LTE-FDD / GSM / GPRS / EDGE. The firmware sets AT+CNMP=2 (automatic)
+//  so the module prefers LTE and falls back to 2G, which is the reason
+//  for choosing this part: a pole-mounted unit on a rural distribution
+//  transformer cannot be relied on to have LTE coverage.
 //
 //  PWRKEY must be wired. Without it the firmware cannot recover a hung
 //  modem without a full power cycle of the enclosure, which is the most
@@ -51,10 +56,10 @@
 #define MODEM_TX_PIN 26 // ESP32 TX  -> modem RX
 #define MODEM_PWRKEY_PIN 4
 #define MODEM_PWRKEY_ACTIVE_HIGH 1
-#define MODEM_PWRKEY_PULSE_MS 1200 // SIM7672S: >1 s pulse to toggle power
+#define MODEM_PWRKEY_PULSE_MS 1200 // A7672S: >1 s pulse to toggle power
 #define MODEM_BOOT_WAIT_MS 12000   // time from PWRKEY release to AT response
 
-// SIM7672S boots at 115200. The previous A7677S firmware raised the link to
+// A7672S boots at 115200. The previous A7677S firmware raised the link to
 // 921600 via AT+IPREX to speed up OTA downloads. That is retained but is now
 // opt-in, because a marginal UART at 921600 corrupts AT parsing in ways that
 // look like network faults.
@@ -95,6 +100,12 @@
 // responsive during the events that matter without paying for a fast
 // cadence around the clock.
 #define FAST_UPLOAD_NEUTRAL_A 60.0f
+
+// The A7672S falls back to GSM/GPRS where there is no LTE, which is the
+// reason for choosing it. A TLS handshake plus a 600 byte POST does not
+// fit in the LTE cadence on a 2G bearer, so stretch the interval by this
+// factor rather than accumulating timeouts.
+#define SLOW_BEARER_INTERVAL_FACTOR 4
 
 // ---------------------------------------------------------------------
 //  Store and forward
