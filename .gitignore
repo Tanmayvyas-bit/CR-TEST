@@ -17,3 +17,9 @@ nul
 data_clear.py   
 substation_cleaned.csv
 single uart 3 pzem.ino
+
+# DT analyzer
+/tools/dt-analyzer/.venv/
+/tools/dt-analyzer/dt_analysis_out/
+__pycache__/
+*.pyc
