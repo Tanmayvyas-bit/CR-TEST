@@ -339,6 +339,33 @@ static bool otaExtractNumber(const String &json, const char *key, size_t &out)
   return true;
 }
 
+// Build a manifest from an `ota` command's params rather than from
+// /firmware/check. The command response looks like:
+//
+//   {"command":{"id":"..","type":"ota","params":{
+//      "version":"3.0.1","firmware_url":"https://..","size":N,
+//      "sha256":".."}}}
+//
+// Server-side, a command may name a specific version, so honouring these
+// params is what makes a targeted rollout possible. /firmware/check only
+// ever answers with the channel's latest.
+inline bool otaManifestFromCommand(const String &json, OtaManifest &m)
+{
+  char url[320];
+  if (!otaExtractString(json, "firmware_url", url, sizeof(url))) return false;
+  if (!otaExtractString(json, "sha256", m.sha256, sizeof(m.sha256))) return false;
+  if (!otaExtractNumber(json, "size", m.size)) return false;
+
+  // "version" is optional in the command params. Without it there is no
+  // way to apply the attempt budget or the probation marker, both of
+  // which are keyed by version, so treat it as required here.
+  if (!otaExtractString(json, "version", m.version, sizeof(m.version)))
+    return false;
+
+  m.url = String(url);
+  return true;
+}
+
 inline bool otaCheck(OtaManifest &m)
 {
   if (!modemLinkHealthy()) return false;

@@ -1,0 +1,48 @@
+# MongoDB for local DTMS development.
+#
+# Only the database runs in Docker. The backend and frontend run with npm
+# so you keep hot reload and readable stack traces.
+#
+#   docker compose up -d
+#   docker compose logs -f mongo
+#   docker compose down            # keeps data
+#   docker compose down -v         # wipes data
+#
+# The backend's default MONGO_URI is mongodb://127.0.0.1:27017/chetrikarayz,
+# which matches the port published below, so no configuration is needed to
+# get started.
+
+services:
+  mongo:
+    image: mongo:7
+    container_name: dtms-mongo
+    restart: unless-stopped
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # Optional web UI for poking at the database. Reach it at
+  # http://localhost:8081 after `docker compose up -d mongo-express`.
+  mongo-express:
+    image: mongo-express:1.0.2
+    container_name: dtms-mongo-express
+    restart: unless-stopped
+    depends_on:
+      mongo:
+        condition: service_healthy
+    ports:
+      - "8081:8081"
+    environment:
+      ME_CONFIG_MONGODB_URL: mongodb://mongo:27017
+      ME_CONFIG_BASICAUTH: "false"
+    profiles: ["tools"]
+
+volumes:
+  mongo-data:

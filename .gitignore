@@ -20,3 +20,7 @@ single uart 3 pzem.ino
 
 # Firmware host tests
 /firmware/test/test_wire_format
+
+# Local development
+/build/
+/local/*.bin

@@ -72,6 +72,12 @@ volatile bool g_otaRequested = false;
 #include "ota.h"
 #include "console.h"
 
+// Set when an `ota` command arrived naming a specific build to install.
+// Declared here rather than with the other shared state because
+// OtaManifest is defined by ota.h above.
+static OtaManifest g_pendingManifest;
+static bool g_pendingManifestValid = false;
+
 // =====================================================================
 //  Device identity
 // =====================================================================
@@ -204,6 +210,22 @@ static void handleCommandJson(const String &body)
     // upload, and starting a multi-minute download from there would
     // reenter the modem driver while it is mid-transaction.
     Serial.println(F("[CMD] ota requested"));
+
+    // The command carries firmware_url, size and sha256 when the server
+    // has a build for us. Keep them: that is how a targeted rollout of a
+    // specific version works. Falling back to /firmware/check would
+    // always fetch the channel's latest instead, silently turning a
+    // pinned deployment into "whatever is newest".
+    if (otaManifestFromCommand(body, g_pendingManifest))
+    {
+      g_pendingManifestValid = true;
+      Serial.printf("[CMD] ota pinned to v%s\n", g_pendingManifest.version);
+    }
+    else
+    {
+      g_pendingManifestValid = false;
+    }
+
     g_otaRequested = true;
   }
 }
@@ -281,14 +303,24 @@ static void pollCommands()
 static void serviceOta()
 {
   OtaManifest m;
-  if (!otaCheck(m))
+
+  if (g_pendingManifestValid)
+  {
+    m = g_pendingManifest;
+    g_pendingManifestValid = false;
+    Serial.printf("[OTA] installing pinned v%s (%u B)\n", m.version,
+                  (unsigned)m.size);
+  }
+  else if (otaCheck(m))
+  {
+    Serial.printf("[OTA] server offers v%s (%u B)\n", m.version,
+                  (unsigned)m.size);
+  }
+  else
   {
     Serial.println(F("[OTA] no update available"));
     return;
   }
-
-  Serial.printf("[OTA] server offers v%s (%u B)\n", m.version,
-                (unsigned)m.size);
 
   if (otaRun(m) == OTA_FLASHED)
   {
