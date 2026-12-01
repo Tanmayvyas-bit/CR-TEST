@@ -64,6 +64,12 @@ static volatile uint32_t g_lastUploadOk = 0;
 static volatile uint32_t g_uploadsOk = 0;
 static volatile uint32_t g_uploadsFail = 0;
 
+// Not static: console.h declares it extern. A static definition with an
+// extern declaration compiles here only because this is a single
+// translation unit, and relying on that is asking for trouble later.
+volatile bool g_otaRequested = false;
+
+#include "ota.h"
 #include "console.h"
 
 // =====================================================================
@@ -124,11 +130,26 @@ static void samplerTask(void *)
       xSemaphoreGive(g_latestMutex);
     }
 
-    // Sampling does not touch the spool. The comms task decides what to
-    // keep, at the upload cadence rather than the sample cadence: a spool
-    // filled at 1 Hz and drained at the upload interval could never catch
-    // up after an outage.
+    // Sampling normally does not touch the spool. The comms task decides
+    // what to keep, at the upload cadence rather than the sample cadence:
+    // a spool filled at 1 Hz and drained at the upload interval could
+    // never catch up after an outage.
     //
+    // The exception is an OTA download, which occupies the comms task for
+    // minutes at a time with the link up. Nothing would be spooled and
+    // nothing uploaded, so a firmware update would punch a hole in the
+    // history exactly as an outage does.
+    if (otaBusy())
+    {
+      static uint32_t lastOtaSpool = 0;
+      uint32_t now = millis();
+      if (now - lastOtaSpool >= g_cal.upload_interval_ms)
+      {
+        lastOtaSpool = now;
+        g_spool.push(encodeSample(s, s.epoch_s));
+      }
+    }
+
     // A neutral current above the threshold means the transformer is well
     // out of balance, which is exactly when the optimisation engine wants
     // fresh data rather than a sample up to one upload interval stale.
@@ -179,11 +200,11 @@ static void handleCommandJson(const String &body)
   }
   else if (body.indexOf("\"ota\"") >= 0)
   {
-    // OTA over the A7672S reuses the segmented AT+HTTPREAD streaming
-    // download in include/ota.h. Not wired up in this build: that file
-    // still calls into include/simcom_gsm.h, and running two modem
-    // drivers side by side is how you get a bricked unit on a pole.
-    Serial.println(F("[CMD] ota requested but not enabled in this build"));
+    // Flagged rather than run inline: this is called from inside an
+    // upload, and starting a multi-minute download from there would
+    // reenter the modem driver while it is mid-transaction.
+    Serial.println(F("[CMD] ota requested"));
+    g_otaRequested = true;
   }
 }
 
@@ -197,6 +218,14 @@ static UploadResult uploadRecord(const SpoolRecord &r)
   {
     g_uploadsOk++;
     g_lastUploadOk = millis();
+
+    // An accepted telemetry POST is the strongest proof a freshly
+    // flashed image actually works: the meter bus produced a plausible
+    // sample and the server took it. That is the signal that ends
+    // probation, so a new build is only trusted once it has done the
+    // job rather than merely reached setup().
+    if (otaPendingConfirmation()) otaConfirm();
+
     if (resp.length()) handleCommandJson(resp);
     return UP_OK;
   }
@@ -247,6 +276,29 @@ static void pollCommands()
     handleCommandJson(resp);
 }
 
+// Run an OTA cycle. Called only from the comms task, between uploads, so
+// the modem is never reentered mid-transaction.
+static void serviceOta()
+{
+  OtaManifest m;
+  if (!otaCheck(m))
+  {
+    Serial.println(F("[OTA] no update available"));
+    return;
+  }
+
+  Serial.printf("[OTA] server offers v%s (%u B)\n", m.version,
+                (unsigned)m.size);
+
+  if (otaRun(m) == OTA_FLASHED)
+  {
+    g_spool.persist(); // do not lose the backlog across the reboot
+    calSave();
+    delay(500);
+    ESP.restart();
+  }
+}
+
 static void commsTask(void *)
 {
   esp_task_wdt_add(NULL);
@@ -255,6 +307,7 @@ static void commsTask(void *)
   uint32_t lastCommandPoll = 0;
   uint32_t lastHeartbeat = 0;
   uint32_t lastModemRetry = 0;
+  uint32_t lastOtaCheck = 0;
   uint8_t consecutiveFailures = 0;
 
   if (modemPowerOn()) modemAttach();
@@ -371,6 +424,21 @@ static void commsTask(void *)
       pollCommands();
     }
 
+    // ---- OTA ----
+    // Pushed via the command channel, which already polls every 30 s.
+    // The periodic check is only a backstop for a device that missed its
+    // command: the old firmware polled /firmware/check every 60 s, which
+    // is 1,440 POSTs a day per device purely to be told there is nothing
+    // to do.
+    bool otaDue = (now - lastOtaCheck >= OTA_CHECK_INTERVAL_MS);
+    if (g_otaRequested || otaDue)
+    {
+      g_otaRequested = false;
+      lastOtaCheck = now;
+      serviceOta();
+      continue;
+    }
+
     // ---- heartbeat ----
     if (now - lastHeartbeat >= HEARTBEAT_INTERVAL_MS)
     {
@@ -473,6 +541,12 @@ void setup()
   Serial.begin(115200);
   delay(300);
 
+  // Before anything else that could panic. If a freshly flashed image
+  // crashes during setup, this is the only code that still gets to run,
+  // and its boot counter is what breaks the loop and restores the
+  // previous partition.
+  otaBootGate();
+
   g_deviceId = deviceIdFromEfuse();
 
   Serial.println();
@@ -481,6 +555,8 @@ void setup()
   Serial.printf("  Device   : %s\n", g_deviceId.c_str());
   Serial.printf("  Firmware : %s (%s)\n", DTMS_FW_VERSION, DTMS_FW_CHANNEL);
   Serial.printf("  Server   : %s\n", API_SERVER);
+  if (otaPendingConfirmation())
+    Serial.println(F("  OTA      : on probation, pending confirmation"));
   Serial.println(F("  Type 'h' for the console"));
   Serial.println(F("====================================="));
 

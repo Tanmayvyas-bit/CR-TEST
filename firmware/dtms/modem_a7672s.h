@@ -572,6 +572,151 @@ inline int modemHttpGet(const String &url, String *responseOut)
   return -1;
 }
 
+// ---------------------------------------------------------------------
+//  Streaming GET
+//
+//  For bodies too large to hold in a String. The modem answers
+//  AT+HTTPREAD with segmented framing:
+//
+//      +HTTPREAD: <n>\r\n<n bytes><...>+HTTPREAD: 0\r\nOK\r\n
+//
+//  Each segment is handed straight to the sink, so the caller never
+//  needs more RAM than its own buffer. Used by the OTA downloader,
+//  which hashes and flashes as the bytes arrive.
+// ---------------------------------------------------------------------
+
+typedef bool (*HttpSink)(const uint8_t *data, size_t len, void *ctx);
+
+inline bool modemHttpStreamBody(size_t bodyLen, HttpSink sink, void *ctx,
+                                uint32_t stallTimeoutMs = 30000)
+{
+  modemFlushInput();
+  ModemSerial.printf("AT+HTTPREAD=0,%u\r\n", (unsigned)bodyLen);
+
+  static const char prefix[] = "+HTTPREAD: ";
+  const size_t prefixLen = sizeof(prefix) - 1;
+
+  uint8_t buf[512];
+  size_t matched = 0;
+  size_t segRemaining = 0;
+  size_t delivered = 0;
+  uint32_t lastActivity = millis();
+
+  while (delivered < bodyLen)
+  {
+    if (millis() - lastActivity > stallTimeoutMs)
+    {
+      Serial.printf("[HTTP] stream stalled at %u/%u bytes\n", (unsigned)delivered,
+                    (unsigned)bodyLen);
+      return false;
+    }
+
+    if (segRemaining > 0)
+    {
+      size_t want = segRemaining < sizeof(buf) ? segRemaining : sizeof(buf);
+      size_t got = ModemSerial.readBytes(buf, want);
+      if (got > 0)
+      {
+        lastActivity = millis();
+        if (!sink(buf, got, ctx)) return false;
+        segRemaining -= got;
+        delivered += got;
+      }
+      else
+      {
+        vTaskDelay(pdMS_TO_TICKS(2));
+      }
+      continue;
+    }
+
+    // Scan for the next segment header.
+    if (!ModemSerial.available())
+    {
+      vTaskDelay(pdMS_TO_TICKS(2));
+      continue;
+    }
+
+    char c = (char)ModemSerial.read();
+    lastActivity = millis();
+
+    if (c == prefix[matched])
+    {
+      if (++matched < prefixLen) continue;
+      matched = 0;
+
+      // Read the decimal length up to the newline.
+      String lenStr;
+      uint32_t lineDeadline = millis() + 5000;
+      bool sawNewline = false;
+      while (millis() < lineDeadline)
+      {
+        if (!ModemSerial.available())
+        {
+          vTaskDelay(pdMS_TO_TICKS(2));
+          continue;
+        }
+        char d = (char)ModemSerial.read();
+        lastActivity = millis();
+        if (d == '\n') { sawNewline = true; break; }
+        if (d != '\r') lenStr += d;
+      }
+      if (!sawNewline) return false;
+
+      lenStr.trim();
+      int comma = lenStr.indexOf(',');
+      if (comma >= 0) lenStr = lenStr.substring(0, comma);
+
+      // A non-numeric length means the framing is lost; bailing out beats
+      // flashing whatever happens to come next.
+      if (lenStr.isEmpty()) return false;
+      for (size_t i = 0; i < lenStr.length(); i++)
+        if (!isDigit(lenStr[i])) return false;
+
+      size_t segLen = (size_t)lenStr.toInt();
+      if (segLen == 0) break; // terminator
+      segRemaining = segLen;
+    }
+    else
+    {
+      matched = (c == prefix[0]) ? 1 : 0;
+    }
+  }
+
+  atCollect(3000); // trailing OK
+  return delivered == bodyLen;
+}
+
+// GET a URL and stream its body through sink. Returns the HTTP status
+// code, or -1 on transport failure.
+inline int modemHttpGetStream(const String &url, HttpSink sink, void *ctx,
+                              size_t *bodyLenOut = nullptr)
+{
+  if (!g_modem.dataUp) return -1;
+  if (!g_modem.httpSession && !modemHttpOpen()) return -1;
+
+  if (atSend("AT+HTTPPARA=\"URL\",\"" + url + "\"", 2000).indexOf("OK") < 0)
+  {
+    modemHttpClose();
+    return -1;
+  }
+
+  String act = atSend("AT+HTTPACTION=0", 120000, "+HTTPACTION:");
+  int bodyLen = 0;
+  int code = modemParseActionCode(act, &bodyLen);
+  if (code < 0)
+  {
+    modemHttpClose();
+    return -1;
+  }
+  if (bodyLenOut) *bodyLenOut = (size_t)bodyLen;
+
+  // Non-2xx bodies are error JSON; let the caller read them the normal way.
+  if (code < 200 || code >= 300) return code;
+  if (bodyLen <= 0) return code;
+
+  return modemHttpStreamBody((size_t)bodyLen, sink, ctx) ? code : -1;
+}
+
 inline bool modemLinkHealthy()
 {
   return g_modem.powered && g_modem.registered && g_modem.dataUp;

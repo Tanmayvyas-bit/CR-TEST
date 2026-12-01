@@ -301,14 +301,103 @@ cancelling — is what the cloud engine should learn. Not the objective itself.
 
 ---
 
-## Not done yet
+## OTA
 
-**OTA.** `include/ota.h` has a working segmented `AT+HTTPREAD` streaming
-download, but it calls into `include/simcom_gsm.h`. Running two modem drivers
-side by side is how you get a bricked unit on a pole, so it is deliberately
-left out of this build; the `ota` command logs and does nothing. Porting it
-onto `modem_a7672s.h` should come before any field deployment, because
-without it every firmware change is a site visit.
+`ota.h` + `ota_logic.h`. Replaces `include/ota.h`.
+
+### Partition table
+
+Rollback needs two app slots. Select a `min_spiffs` / `Minimal SPIFFS` board
+option, or any partition CSV with `ota_0`, `ota_1` and an `otadata` entry.
+`otaPreflight()` refuses to start if `esp_ota_get_next_update_partition()`
+returns nothing or the image does not fit, so a single-app partition table
+fails cleanly at the check rather than halfway through a write.
+
+Enabling `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE` in the ESP-IDF config adds a
+bootloader-level safety net on top of the firmware's own. It is **off** in the
+stock Arduino core, which is why the probation mechanism below does not depend
+on it. `otaConfirm()` calls `esp_ota_mark_app_valid_cancel_rollback()` either
+way; it returns an error when the feature is absent, which is harmless.
+
+### Commit protocol
+
+```
+download -> hash -> verify -> Update.end()
+  -> record {pending version, previous partition} in NVS
+  -> reboot
+new image: otaBootGate() runs first in setup(), before anything that can panic
+  -> increments a boot counter and persists it immediately
+  -> over budget? restore the previous partition and reboot
+new image proves itself: a telemetry POST is accepted
+  -> otaConfirm() clears probation and reports success
+```
+
+Confirmation is deliberately tied to an accepted telemetry POST rather than to
+reaching the end of `setup()`. That one event proves the meter bus produced a
+plausible sample *and* the modem reached the server, which is the actual job.
+An image that boots cleanly but cannot read the PZEM bus is still a failure,
+and probation should catch it.
+
+Because `otaBootGate()` persists its counter before any other subsystem
+initialises, an image that panics in `setup()` still rolls back: each crash is
+another boot, and after `OTA_MAX_BOOT_ATTEMPTS` (3) the gate restores the
+previous partition.
+
+### Why range requests
+
+The download endpoint has supported `?start=&end=` with 206 responses and a
+`Content-Range` header all along. The old firmware never used it. Instead it
+ran a two-phase strategy: a cursor-based `AT+HTTPREAD` burst for roughly the
+first 75%, then up to 20 rounds of re-fetching the *entire* object while
+trying to read at increasing offsets out of the modem's own HTTP buffer. When
+that ran out of sessions it reported `Incomplete`.
+
+Each block is now an independent, bounded, retryable HTTP GET, and the modem's
+buffer never holds more than `OTA_BLOCK_SIZE` (32 KB default). One HTTP
+session stays open across blocks so the TCP and TLS setup is not repeated.
+
+A short block aborts the whole download rather than retrying in place.
+`Update.write()` is an append-only stream with no notion of offset, so once
+its cursor and the download offset diverge there is no way to rewind; the only
+safe move is to start over. The old code had the same hazard and no such
+check, which combined with the missing digest verification meant a shifted
+image could flash and boot.
+
+### Tunables
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `OTA_BLOCK_SIZE` | 32768 | bytes per range request |
+| `OTA_MAX_BOOT_ATTEMPTS` | 3 | boots allowed before rollback |
+| `OTA_MAX_ATTEMPTS_PER_VERSION` | 3 | downloads of one version before lockout |
+| `OTA_MIN_RSSI_DBM` | -103 | signal floor to start a download |
+| `OTA_MIN_FREE_HEAP` | 40000 | heap floor |
+| `OTA_TOTAL_DEADLINE_MS` | 900000 | hard stop regardless of progress |
+| `OTA_CHECK_INTERVAL_MS` | 24 h | backstop poll; normally pushed by command |
+
+### Console
+
+```
+ota            show probation and lockout state, queue a check
+ota clear      clear the failed-version lockout
+```
+
+### Tests
+
+`ota_logic.h` has no Arduino dependency: version comparison, digest handling,
+block planning and the attempt budget are host tested (105 checks). The block
+planner is checked for exact tiling across nine image sizes, because a gap or
+an overlap would not fail loudly, it would flash a shifted image that still
+passes the length check.
+
+`semver_parity.js` runs the server's own `semverGt()` against the device's
+`otaVersionGreater()` over 324 version pairs. If the two disagree, the device
+either refuses an update the server keeps offering or accepts one it should
+not, and both present as an OTA loop.
+
+---
+
+## Not done yet
 
 **TLS is encrypted but not authenticated.** `AT+CSSLCFG="authmode",0,0` skips
 server certificate verification, carried over from v2, which is what keeps
@@ -317,6 +406,14 @@ impersonate the server. Commands are additionally gated by the API key, so
 this is acceptable for a monitoring pilot — but it must be fixed before the
 engine is allowed to command live phase switching, since at that point a
 forged command operates real contactors.
+
+This now matters more than it did, because OTA runs over the same unverified
+channel. SHA-256 verification protects against a *corrupt* download, not a
+*malicious* one: an attacker who can impersonate the server supplies both the
+image and the digest it is checked against. Pinning the server certificate, or
+signing the image with a key whose public half is baked into the firmware,
+closes that. Signature verification is the stronger of the two, because it
+also survives a compromise of the server itself.
 
 **Not compile-verified.** The sandbox this was written in has no network
 access, so the ESP32 toolchain could not be installed. The host-testable core

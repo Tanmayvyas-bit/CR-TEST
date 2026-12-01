@@ -95,6 +95,13 @@
 #define HEARTBEAT_INTERVAL_MS 300000
 #define MODEM_RETRY_INTERVAL_MS 30000
 
+// OTA is pushed over the command channel, which is already polled every
+// COMMAND_POLL_INTERVAL_MS. This is only a backstop for a device that
+// missed its command. The old firmware polled /firmware/check every
+// 60 s: 1,440 POSTs per device per day purely to be told there is
+// nothing to do, on a metered SIM, across the whole fleet.
+#define OTA_CHECK_INTERVAL_MS 86400000UL // 24 h
+
 // Upload immediately, ignoring UPLOAD_INTERVAL_MS, when the measured
 // neutral current crosses this threshold. Keeps the balancing loop
 // responsive during the events that matter without paying for a fast

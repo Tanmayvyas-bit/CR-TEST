@@ -6,6 +6,7 @@
 #include "pzem_bus.h"
 #include "modem_a7672s.h"
 #include "telemetry.h"
+#include "ota.h"
 
 // =====================================================================
 //  Serial commissioning console
@@ -19,6 +20,7 @@
 
 extern TransformerSample g_latest;
 extern String g_deviceId;
+extern volatile bool g_otaRequested;
 
 inline void consoleHelp()
 {
@@ -34,6 +36,8 @@ inline void consoleHelp()
   Serial.println(F("  interval <ms>           upload interval"));
   Serial.println(F("  save                    persist settings to NVS"));
   Serial.println(F("  at <command>            raw AT passthrough"));
+  Serial.println(F("  ota                     check for firmware now"));
+  Serial.println(F("  ota clear               clear the failed-version lockout"));
   Serial.println(F("  reset                   reboot"));
   Serial.println(F("  h                       this help"));
   Serial.println(F("  ch = r | y | b | n"));
@@ -219,6 +223,38 @@ inline void consoleLine(const String &line)
   {
     calSave();
     Serial.println(F("saved to NVS"));
+  }
+  else if (cmd == "ota")
+  {
+    OtaState st;
+    otaStateLoad(st);
+
+    if (n >= 2 && tok[1] == "clear")
+    {
+      st.failedVersion[0] = '\0';
+      st.failedCount = 0;
+      otaStateSave(st);
+      Serial.println(F("failed-version lockout cleared"));
+      return;
+    }
+
+    Serial.printf("status    : %s\n", otaStatus().c_str());
+    Serial.printf("running   : %s\n", DTMS_FW_VERSION);
+    Serial.printf("probation : %s\n",
+                  st.pendingVersion[0] ? st.pendingVersion : "none");
+    if (st.pendingVersion[0])
+      Serial.printf("boots     : %u/%u\n", st.bootCount, OTA_MAX_BOOT_ATTEMPTS);
+    Serial.printf("locked out: %s", st.failedVersion[0] ? st.failedVersion : "none");
+    if (st.failedVersion[0])
+      Serial.printf(" (%u/%u failures)", st.failedCount,
+                    OTA_MAX_ATTEMPTS_PER_VERSION);
+    Serial.println();
+
+    if (otaBusy()) { Serial.println(F("already running")); return; }
+    if (!modemLinkHealthy()) { Serial.println(F("link down")); return; }
+
+    g_otaRequested = true;
+    Serial.println(F("check queued; the comms task will run it"));
   }
   else if (cmd == "at")
   {
