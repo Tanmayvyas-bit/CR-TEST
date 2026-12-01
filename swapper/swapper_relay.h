@@ -19,9 +19,9 @@ inline void initRelays()
     // output register. Doing this first (rather than pinMode() first)
     // removes the brief window where the pin could otherwise settle to an
     // undriven/undefined level while the relay driver is already enabled.
-    digitalWrite(RELAY_R_PIN, HIGH);
-    digitalWrite(RELAY_Y_PIN, HIGH);
-    digitalWrite(RELAY_B_PIN, HIGH);
+    digitalWrite(RELAY_R_PIN, LOW);
+    digitalWrite(RELAY_Y_PIN, LOW);
+    digitalWrite(RELAY_B_PIN, LOW);
 
     pinMode(RELAY_R_PIN, OUTPUT);
     pinMode(RELAY_Y_PIN, OUTPUT);
@@ -32,18 +32,18 @@ inline void initRelays()
     pinMode(FB_B, INPUT);
 
     // Re-assert, since pinMode() on some cores can reset output state.
-    digitalWrite(RELAY_R_PIN, HIGH);
-    digitalWrite(RELAY_Y_PIN, HIGH);
-    digitalWrite(RELAY_B_PIN, HIGH);
+    digitalWrite(RELAY_R_PIN, LOW);
+    digitalWrite(RELAY_Y_PIN, LOW);
+    digitalWrite(RELAY_B_PIN, LOW);
 
     activePhase = 'N';
 }
 
 inline void allRelaysOff()
 {
-    digitalWrite(RELAY_R_PIN, HIGH);
-    digitalWrite(RELAY_Y_PIN, HIGH);
-    digitalWrite(RELAY_B_PIN, HIGH);
+    digitalWrite(RELAY_R_PIN, LOW);
+    digitalWrite(RELAY_Y_PIN, LOW);
+    digitalWrite(RELAY_B_PIN, LOW);
     activePhase = 'N';
 }
 
@@ -75,9 +75,9 @@ inline bool verifyPhaseFeedback(char phase)
 inline int countRelaysOn()
 {
     int count = 0;
-    if (digitalRead(RELAY_R_PIN) == LOW) count++;
-    if (digitalRead(RELAY_Y_PIN) == LOW) count++;
-    if (digitalRead(RELAY_B_PIN) == LOW) count++;
+    if (digitalRead(RELAY_R_PIN) == HIGH) count++;//
+    if (digitalRead(RELAY_Y_PIN) == HIGH) count++;
+    if (digitalRead(RELAY_B_PIN) == HIGH) count++;
     return count;
 }
 
@@ -126,9 +126,9 @@ inline bool switchToPhase(char phase)
         return true;
     }
 
-    if (phase == 'R') digitalWrite(RELAY_R_PIN, LOW);
-    if (phase == 'Y') digitalWrite(RELAY_Y_PIN, LOW);
-    if (phase == 'B') digitalWrite(RELAY_B_PIN, LOW);
+    if (phase == 'R') digitalWrite(RELAY_R_PIN, HIGH);//
+    if (phase == 'Y') digitalWrite(RELAY_Y_PIN, HIGH);
+    if (phase == 'B') digitalWrite(RELAY_B_PIN, HIGH);
 
     delay(FEEDBACK_SETTLE_MS);
 
@@ -166,11 +166,11 @@ inline void printRelayStatus()
     Serial.println(activePhase);
 
     Serial.print("R Relay: ");
-    Serial.println(digitalRead(RELAY_R_PIN) == LOW ? "ON" : "OFF");
+    Serial.println(digitalRead(RELAY_R_PIN) == HIGH ? "ON" : "OFF");//
     Serial.print("Y Relay: ");
-    Serial.println(digitalRead(RELAY_Y_PIN) == LOW ? "ON" : "OFF");
+    Serial.println(digitalRead(RELAY_Y_PIN) == HIGH ? "ON" : "OFF");
     Serial.print("B Relay: ");
-    Serial.println(digitalRead(RELAY_B_PIN) == LOW ? "ON" : "OFF");
+    Serial.println(digitalRead(RELAY_B_PIN) == HIGH ? "ON" : "OFF");
 
     Serial.print("R Feedback: ");
     Serial.println(feedbackR_ON() ? "ON" : "OFF");
